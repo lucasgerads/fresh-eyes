@@ -1,9 +1,10 @@
-"""CLI entry point: parses flags, orchestrates diff + review + marker write."""
+"""CLI entry point: parses flags, orchestrates diff + review."""
 
 from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 from . import __version__, diff, reviewers
 
@@ -18,38 +19,86 @@ def _build_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"fresh-eyes {__version__}",
     )
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument(
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
         "--full",
         action="store_true",
         help="Diff entire branch against the default branch (auto-detected)",
     )
-    group.add_argument(
+    mode_group.add_argument(
         "--staged",
         action="store_true",
-        help="Review staged changes (does not update the marker)",
+        help="Review staged changes",
     )
-    group.add_argument(
+    mode_group.add_argument(
         "--all",
         action="store_true",
-        help="Review the entire codebase from scratch (one-time baseline; advances marker)",
+        help="Review the entire codebase from scratch (one-time baseline)",
     )
-    group.add_argument(
-        "--reset",
-        action="store_true",
-        help="Interactively reset the marker to a new baseline",
+    mode_group.add_argument(
+        "--since",
+        metavar="COMMIT",
+        help="Diff from COMMIT to HEAD. Accepts any ref git can resolve (SHA, HEAD~3, branch, tag).",
     )
-    group.add_argument(
+    mode_group.add_argument(
         "--init",
         action="store_true",
         help="Enable fresh-eyes in this repo",
     )
-    group.add_argument(
+    mode_group.add_argument(
         "--disable",
         action="store_true",
         help="Disable fresh-eyes in this repo",
     )
+
+    context_group = parser.add_mutually_exclusive_group()
+    context_group.add_argument(
+        "--context",
+        metavar="TEXT",
+        help="Describe what the change is supposed to do. Anchors the review to the author's stated intent.",
+    )
+    context_group.add_argument(
+        "--context-file",
+        metavar="PATH",
+        help="Read intent context from a file (relative to CWD). Useful for spec docs.",
+    )
+
+    parser.add_argument(
+        "--full-files",
+        action="store_true",
+        help="Attach the full post-change content of every changed file. Higher signal, more tokens.",
+    )
     return parser
+
+
+def _resolve_context(args: argparse.Namespace) -> tuple[str | None, int]:
+    """Return (intent_text, exit_code). exit_code is 0 unless the file read failed."""
+    if args.context:
+        return args.context, 0
+    if args.context_file:
+        path = Path(args.context_file)
+        if not path.is_file():
+            print(f"ERROR: context file not found: {args.context_file}", file=sys.stderr)
+            return None, 1
+        return path.read_text(), 0
+    return None, 0
+
+
+def _gather_full_files(
+    mode: str, head_at_start: str, since_hash: str | None
+) -> list[tuple[str, str]]:
+    """Read the post-change content of every changed file. Skips deletions and --all."""
+    if mode == "all":
+        return []
+    paths = diff.changed_files(mode, head_at_start, since_hash)
+    ref = ":" if mode == "staged" else head_at_start
+    out: list[tuple[str, str]] = []
+    for p in paths:
+        content = diff.read_file_at(ref, p)
+        if content is None:
+            continue
+        out.append((p, content))
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -75,56 +124,56 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
-        if args.reset:
-            branch = diff.current_branch()
-            new_hash = diff.reset_interactive()
-            if new_hash is None:
-                print("Aborted.")
-                return 0
-            diff.write_marker(branch, new_hash)
-            print(f"Marker reset to {new_hash[:7]} on branch '{branch}'.")
-            return 0
-
         head_at_start = diff.head_hash()
-        branch = diff.current_branch()
-        mode = (
-            "full" if args.full
-            else "all" if args.all
-            else "staged" if args.staged
-            else "normal"
-        )
-        marker = diff.read_marker(branch) if mode == "normal" else None
 
-        try:
-            diff_text = diff.compute_diff(mode, head_at_start, marker)
-        except diff.MissingCommitError as e:
-            short = e.commit_hash[:7]
-            print(
-                f"ERROR: Last reviewed commit {short} no longer exists.\n"
-                "This can happen after a rebase or force push.\n"
-                "Run `fresh-eyes --reset` to fix this manually, then retry.",
-                file=sys.stderr,
-            )
-            return 1
+        if args.full:
+            mode = "full"
+            since_hash = None
+        elif args.all:
+            mode = "all"
+            since_hash = None
+        elif args.staged:
+            mode = "staged"
+            since_hash = None
+        else:
+            mode = "since"
+            since_ref = args.since or "HEAD~1"
+            if not diff.commit_exists(since_ref):
+                print(f"ERROR: commit {since_ref} not found.", file=sys.stderr)
+                return 1
+            since_hash = diff.resolve_commit(since_ref)
+
+        intent, ctx_exit = _resolve_context(args)
+        if ctx_exit != 0:
+            return ctx_exit
+
+        diff_text = diff.compute_diff(mode, head_at_start, since_hash)
 
         if not diff_text.strip():
             print("No reviewable changes.")
             return 0
 
-        summary = diff.summarize_diff(mode, head_at_start, marker, diff_text)
+        summary = diff.summarize_diff(mode, head_at_start, diff_text, since_hash)
 
-        if diff.size_exceeded(diff_text):
-            print(f"Diff too large to review: {summary}. Skipping.")
-            print("Consider using --full on a smaller branch, or reviewing in chunks.")
+        files = _gather_full_files(mode, head_at_start, since_hash) if args.full_files else []
+        prompt = reviewers.build_prompt(diff_text, intent=intent, files=files)
+
+        if diff.size_exceeded(prompt):
+            print(f"Review payload too large to send: {summary}. Skipping.")
+            print("Consider narrowing the range with --since, dropping --full-files, or reviewing in chunks.")
             return 0
 
-        print(f"Reviewing: {summary}\n", flush=True)
+        extras = []
+        if intent:
+            extras.append("with intent context")
+        if files:
+            noun = "file" if len(files) == 1 else "files"
+            extras.append(f"+ {len(files)} full {noun}")
+        suffix = f" ({', '.join(extras)})" if extras else ""
+        print(f"Reviewing: {summary}{suffix}\n", flush=True)
 
-        body = reviewers.review_with_gemini(diff_text)
+        body = reviewers.review_with_gemini(prompt)
         print(reviewers.format_output(reviewers.GEMINI_LABEL, body))
-
-        if mode in ("normal", "full", "all"):
-            diff.write_marker(branch, head_at_start)
 
         return 0
 

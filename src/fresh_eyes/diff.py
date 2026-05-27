@@ -1,9 +1,8 @@
-"""Git diff computation, marker management, and noise filtering."""
+"""Git diff computation, activation gate, and noise filtering."""
 
 from __future__ import annotations
 
 import subprocess
-import sys
 from pathlib import Path
 
 
@@ -22,12 +21,6 @@ NOISE_EXCLUDES = [
     ":(exclude)dist/**",
     ":(exclude)build/**",
 ]
-
-
-class MissingCommitError(Exception):
-    def __init__(self, commit_hash: str):
-        super().__init__(commit_hash)
-        self.commit_hash = commit_hash
 
 
 class GitError(Exception):
@@ -53,12 +46,6 @@ def _git_dir() -> Path:
     return Path(_git("rev-parse", "--git-dir").strip())
 
 
-def marker_path(branch: str) -> Path:
-    # Slashes in branch names (e.g. "feat/foo") flatten to underscores so the filename stays one segment.
-    safe = branch.replace("/", "_")
-    return _git_dir() / f"fresh_eyes_last_{safe}"
-
-
 def enabled_marker_path() -> Path:
     return _git_dir() / "fresh_eyes_enabled"
 
@@ -79,17 +66,6 @@ def disable() -> bool:
     return False
 
 
-def read_marker(branch: str) -> str | None:
-    p = marker_path(branch)
-    if not p.exists():
-        return None
-    return p.read_text().strip() or None
-
-
-def write_marker(branch: str, commit_hash: str) -> None:
-    marker_path(branch).write_text(commit_hash + "\n")
-
-
 def default_branch() -> str:
     try:
         out = _git("symbolic-ref", "refs/remotes/origin/HEAD").strip()
@@ -98,7 +74,7 @@ def default_branch() -> str:
         return "main"
 
 
-def _commit_exists(commit_hash: str) -> bool:
+def commit_exists(commit_hash: str) -> bool:
     result = subprocess.run(
         ["git", "cat-file", "-t", commit_hash],
         capture_output=True,
@@ -107,7 +83,40 @@ def _commit_exists(commit_hash: str) -> bool:
     return result.returncode == 0 and result.stdout.strip() == "commit"
 
 
-def compute_diff(mode: str, head_at_start: str, marker: str | None) -> str:
+def resolve_commit(ref: str) -> str:
+    return _git("rev-parse", ref).strip()
+
+
+def changed_files(mode: str, head_at_start: str, since_hash: str | None) -> list[str]:
+    if mode == "staged":
+        args = ["diff", "--cached", "--name-only", "--", *NOISE_EXCLUDES]
+    elif mode == "full":
+        args = ["diff", "--name-only", default_branch(), head_at_start, "--", *NOISE_EXCLUDES]
+    elif mode == "since":
+        assert since_hash is not None
+        args = ["diff", "--name-only", since_hash, head_at_start, "--", *NOISE_EXCLUDES]
+    else:
+        return []
+    out = _git(*args)
+    return [line for line in out.splitlines() if line.strip()]
+
+
+def read_file_at(ref: str, path: str) -> str | None:
+    """Read file content at a git ref. ref=':' reads from the index.
+    Returns None if the file does not exist there (e.g. deleted in the diff)."""
+    result = subprocess.run(
+        ["git", "show", f"{ref}:{path}"],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout
+
+
+def compute_diff(
+    mode: str, head_at_start: str, since_hash: str | None = None
+) -> str:
     if mode == "full":
         base = default_branch()
         args = ["diff", base, head_at_start, "--", *NOISE_EXCLUDES]
@@ -115,13 +124,10 @@ def compute_diff(mode: str, head_at_start: str, marker: str | None) -> str:
         args = ["diff", EMPTY_TREE_SHA, head_at_start, "--", *NOISE_EXCLUDES]
     elif mode == "staged":
         args = ["diff", "--cached", "--", *NOISE_EXCLUDES]
-    elif mode == "normal":
-        if marker is None:
-            args = ["diff", f"{head_at_start}~1", head_at_start, "--", *NOISE_EXCLUDES]
-        else:
-            if not _commit_exists(marker):
-                raise MissingCommitError(marker)
-            args = ["diff", marker, head_at_start, "--", *NOISE_EXCLUDES]
+    elif mode == "since":
+        if since_hash is None:
+            raise ValueError("since mode requires since_hash")
+        args = ["diff", since_hash, head_at_start, "--", *NOISE_EXCLUDES]
     else:
         raise ValueError(f"unknown mode: {mode}")
     return _git(*args)
@@ -154,7 +160,7 @@ def _format_tokens(chars: int) -> str:
 
 
 def summarize_diff(
-    mode: str, head_at_start: str, marker: str | None, diff_text: str
+    mode: str, head_at_start: str, diff_text: str, since_hash: str | None = None
 ) -> str:
     head_short = head_at_start[:7]
     files = _count_diff_files(diff_text)
@@ -174,36 +180,11 @@ def summarize_diff(
             f"({_plural(commits, 'commit')}, {_plural(files, 'file')}, ~{tokens})"
         )
 
-    # normal mode
-    if marker is None:
-        range_str = f"HEAD~1..{head_short}"
-        commits = 1
-    else:
-        range_str = f"{marker[:7]}..{head_short}"
-        commits = _count_commits(f"{marker}..{head_at_start}")
+    # since mode (also covers the bare default, which resolves to HEAD~1 in the CLI)
+    assert mode == "since" and since_hash is not None
+    since_short = since_hash[:7]
+    commits = _count_commits(f"{since_hash}..{head_at_start}")
     return (
-        f"{range_str} "
+        f"{since_short}..{head_short} "
         f"({_plural(commits, 'commit')}, {_plural(files, 'file')}, ~{tokens})"
     )
-
-
-def reset_interactive() -> str | None:
-    print("⚠️  Resetting last reviewed commit.")
-    print("Options:")
-    print("  1) Use HEAD~1 (previous commit)")
-    print("  2) Enter a commit hash manually")
-    print("  3) Abort")
-    choice = input("\nChoice [1/2/3]: ").strip()
-    if choice == "1":
-        try:
-            return _git("rev-parse", "HEAD~1").strip()
-        except GitError as e:
-            print(f"ERROR: could not resolve HEAD~1: {e}", file=sys.stderr)
-            return None
-    if choice == "2":
-        h = input("Enter commit hash: ").strip()
-        if not _commit_exists(h):
-            print(f"ERROR: commit {h} not found.", file=sys.stderr)
-            return None
-        return _git("rev-parse", h).strip()
-    return None
