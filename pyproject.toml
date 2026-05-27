@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fresh-eyes"
+version = "0.2.0"
+description = "Independent AI peer review of git diffs for Claude Code and other coding agents"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Lucas Gerads", email = "me@lucasgerads.com" }]
+requires-python = ">=3.11"
+keywords = ["code-review", "git", "ai", "claude-code", "peer-review"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Version Control :: Git",
+]
+dependencies = ["openai>=1.40"]
+
+[project.urls]
+Homepage = "https://github.com/lucasgerads/fresh-eyes"
+Source = "https://github.com/lucasgerads/fresh-eyes"
+Issues = "https://github.com/lucasgerads/fresh-eyes/issues"
+
+[project.scripts]
+fresh-eyes = "fresh_eyes.cli:main"
+fe = "fresh_eyes.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fresh_eyes"]
