@@ -1,15 +1,12 @@
-"""Reviewer API calls and output formatting."""
+"""Reviewer registry, parallel dispatch, and output formatting."""
 
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 
 from openai import OpenAI
-
-
-GEMINI_MODEL = "gemini-2.5-flash"
-GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
-GEMINI_LABEL = "Gemini 2.5 Flash"
 
 
 SYSTEM_INSTRUCTIONS = """You are a senior engineer doing a code review. You are NOT the author.
@@ -27,10 +24,72 @@ Do not give generic praise. Do not invent issues not visible in the diff.
 """
 
 
+@dataclass(frozen=True)
+class Reviewer:
+    name: str          # CLI slug: "gemini" | "mistral" | "deepseek"
+    label: str         # Human header in output
+    env_var: str       # API key env var
+    base_url: str      # OpenAI-compatible endpoint
+    model_env_var: str # Env var that can override default_model
+    default_model: str
+
+
+REVIEWERS: list[Reviewer] = [
+    Reviewer(
+        name="gemini",
+        label="Gemini 2.5 Flash",
+        env_var="GEMINI_API_KEY",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        model_env_var="FRESH_EYES_GEMINI_MODEL",
+        default_model="gemini-2.5-flash",
+    ),
+    Reviewer(
+        name="mistral",
+        label="Mistral Medium 3.5",
+        env_var="MISTRAL_API_KEY",
+        base_url="https://api.mistral.ai/v1/",
+        model_env_var="FRESH_EYES_MISTRAL_MODEL",
+        default_model="mistral-medium-latest",
+    ),
+    Reviewer(
+        name="deepseek",
+        label="DeepSeek V3",
+        env_var="DEEPSEEK_API_KEY",
+        base_url="https://api.deepseek.com/v1/",
+        model_env_var="FRESH_EYES_DEEPSEEK_MODEL",
+        default_model="deepseek-chat",
+    ),
+]
+
+
+REVIEWER_NAMES = [r.name for r in REVIEWERS]
+
+
 class MissingKeyError(Exception):
     def __init__(self, env_var: str):
         super().__init__(env_var)
         self.env_var = env_var
+
+
+def _by_name(name: str) -> Reviewer:
+    for r in REVIEWERS:
+        if r.name == name:
+            return r
+    raise ValueError(f"unknown reviewer: {name}")
+
+
+def enabled_reviewers(only: str | None) -> list[Reviewer]:
+    """Resolve which reviewers to run.
+
+    If `only` is given, return just that reviewer (raise MissingKeyError if its
+    key is absent). Otherwise return all reviewers whose API key is set.
+    """
+    if only:
+        r = _by_name(only)
+        if not os.environ.get(r.env_var):
+            raise MissingKeyError(r.env_var)
+        return [r]
+    return [r for r in REVIEWERS if os.environ.get(r.env_var)]
 
 
 def build_prompt(
@@ -68,16 +127,30 @@ def build_prompt(
     return "\n\n".join(parts)
 
 
-def review_with_gemini(prompt: str) -> str:
-    key = os.environ.get("GEMINI_API_KEY")
-    if not key:
-        raise MissingKeyError("GEMINI_API_KEY")
-    client = OpenAI(api_key=key, base_url=GEMINI_BASE_URL)
-    response = client.chat.completions.create(
-        model=GEMINI_MODEL,
-        messages=[{"role": "user", "content": prompt}],
-    )
-    return response.choices[0].message.content or ""
+def run_one(reviewer: Reviewer, prompt: str) -> tuple[str, str]:
+    """Call a single reviewer. Returns (label, body). Failure is captured into
+    the body so one bad API does not kill the whole run."""
+    try:
+        key = os.environ[reviewer.env_var]
+        model = os.environ.get(reviewer.model_env_var, reviewer.default_model)
+        client = OpenAI(api_key=key, base_url=reviewer.base_url)
+        response = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        body = response.choices[0].message.content or ""
+        return reviewer.label, body
+    except Exception as exc:
+        return reviewer.label, f"_Reviewer failed: {exc}_"
+
+
+def run_all(reviewers: list[Reviewer], prompt: str) -> list[tuple[str, str]]:
+    """Run reviewers in parallel. Results returned in REVIEWERS registration order."""
+    if not reviewers:
+        return []
+    with ThreadPoolExecutor(max_workers=len(reviewers)) as ex:
+        results = list(ex.map(lambda r: run_one(r, prompt), reviewers))
+    return results
 
 
 def format_output(label: str, body: str) -> str:

@@ -64,9 +64,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
-        "--full-files",
+        "--diff-only",
         action="store_true",
-        help="Attach the full post-change content of every changed file. Higher signal, more tokens.",
+        help="Send only the diff hunks (no full file content). Lower signal, fewer tokens. By default, the post-change content of every changed file is attached.",
+    )
+    parser.add_argument(
+        "--only",
+        metavar="REVIEWER",
+        choices=reviewers.REVIEWER_NAMES,
+        help=f"Run only the named reviewer ({', '.join(reviewers.REVIEWER_NAMES)}). Overrides key-presence selection.",
     )
     return parser
 
@@ -155,32 +161,41 @@ def main(argv: list[str] | None = None) -> int:
 
         summary = diff.summarize_diff(mode, head_at_start, diff_text, since_hash)
 
-        files = _gather_full_files(mode, head_at_start, since_hash) if args.full_files else []
+        files = [] if args.diff_only else _gather_full_files(mode, head_at_start, since_hash)
         prompt = reviewers.build_prompt(diff_text, intent=intent, files=files)
 
         if diff.size_exceeded(prompt):
             print(f"Review payload too large to send: {summary}. Skipping.")
-            print("Consider narrowing the range with --since, dropping --full-files, or reviewing in chunks.")
+            print("Consider narrowing the range with --since, adding --diff-only, or reviewing in chunks.")
             return 0
+
+        active = reviewers.enabled_reviewers(args.only)
+        if not active:
+            print(
+                "ERROR: no reviewer API keys found. Set at least one of: "
+                "GEMINI_API_KEY, MISTRAL_API_KEY, DEEPSEEK_API_KEY.",
+                file=sys.stderr,
+            )
+            return 2
 
         extras = []
         if intent:
             extras.append("with intent context")
-        if files:
-            noun = "file" if len(files) == 1 else "files"
-            extras.append(f"+ {len(files)} full {noun}")
+        if args.diff_only:
+            extras.append("diff hunks only")
+        if len(active) > 1:
+            extras.append(f"{len(active)} reviewers")
         suffix = f" ({', '.join(extras)})" if extras else ""
         print(f"Reviewing: {summary}{suffix}\n", flush=True)
 
-        body = reviewers.review_with_gemini(prompt)
-        print(reviewers.format_output(reviewers.GEMINI_LABEL, body))
+        for label, body in reviewers.run_all(active, prompt):
+            print(reviewers.format_output(label, body))
 
         return 0
 
     except reviewers.MissingKeyError as e:
         print(
-            f"ERROR: {e.env_var} is not set. "
-            "Export your Gemini API key and try again.",
+            f"ERROR: {e.env_var} is not set.",
             file=sys.stderr,
         )
         return 2

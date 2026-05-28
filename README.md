@@ -18,11 +18,19 @@ This installs two equivalent commands: `fresh-eyes` (canonical) and `fe` (typeab
 
 ## Setup
 
-Export your Gemini API key (get one at https://aistudio.google.com/apikey):
+`fresh-eyes` calls three independent reviewers (Gemini, Mistral, DeepSeek). Export a key for each one you want to use — the tool runs whichever providers have keys set. At least one is required.
 
 ```bash
-export GEMINI_API_KEY=your-key-here
+export GEMINI_API_KEY=your-key-here       # https://aistudio.google.com/apikey  (free tier)
+export MISTRAL_API_KEY=your-key-here      # https://console.mistral.ai          (paid)
+export DEEPSEEK_API_KEY=your-key-here     # https://platform.deepseek.com       (paid)
 ```
+
+### Reviewer selection
+
+- Whichever `*_API_KEY` env vars are set decides which reviewers run. Set all three for the strongest review (different blind spots compound); set one for a quick check.
+- `--only <gemini|mistral|deepseek>` runs a single reviewer for the current invocation, even if other keys are set.
+- Override the default model for any reviewer with `FRESH_EYES_GEMINI_MODEL`, `FRESH_EYES_MISTRAL_MODEL`, or `FRESH_EYES_DEEPSEEK_MODEL`.
 
 ## Activation
 
@@ -53,18 +61,18 @@ fresh-eyes --staged             # review staged-but-uncommitted changes
 
 `--since` accepts anything `git rev-parse` resolves: SHAs, branch names, tags, `HEAD~N`. This is how Claude Code can scope a review around the actual unit of work rather than a fixed window.
 
-### Adding intent and file context
+### Adding intent and trimming context
 
-By default the reviewer sees only the diff hunks plus ~3 lines of surrounding context per hunk — not whole files, and no idea what the change is *supposed* to do. Two opt-in flags raise the signal when you need it:
+By default the reviewer sees the diff hunks **and** the full post-change content of every changed file, so it can see callers, types, and surrounding code without hallucinating about what's outside the hunk. What it does *not* know is what the change is *supposed* to do — pass `--context` for that.
 
 ```bash
 fresh-eyes --context "Adds rate limiting to the /login endpoint. Should reject >5 req/min per IP."
 fresh-eyes --context-file SPEC.md          # read intent from a file (relative to CWD)
-fresh-eyes --full-files                    # attach full post-change content of each changed file
-fresh-eyes --since HEAD~3 --full-files --context "Refactors auth to use the new token store"
+fresh-eyes --diff-only                     # send only diff hunks, skip full files (trim tokens)
+fresh-eyes --since HEAD~3 --context "Refactors auth to use the new token store"
 ```
 
-Use `--context` to tell the reviewer the author's stated goal — the prompt asks it to use this for grading "does the diff do what the author claims?" while still surfacing out-of-scope issues. Use `--full-files` when the reviewer needs to see callers, types, or surrounding code not visible in the diff hunks.
+Use `--context` to tell the reviewer the author's stated goal — the prompt asks it to use this for grading "does the diff do what the author claims?" while still surfacing out-of-scope issues. Use `--diff-only` to drop the full-file attachments when you know the diff is self-contained or the changed files are very large (cuts token cost on paid providers).
 
 ## Claude Code integration
 
@@ -78,10 +86,10 @@ You can now invoke `/fresh-eyes` or `/fe` in a Claude Code session. The command 
 
 ## How it works
 
-- **Stateless**: every invocation is explicit about scope. Default is the last commit; pass `--since <commit>` for anything else. No marker files, no hidden state.
+- **Stateless**: every invocation is explicit about scope. Default is the last commit; pass `--since <commit>` for anything else. No review-history markers, no hidden state about previous runs.
 - **One model per run** today (Gemini 2.5 Flash). The output is emitted under a `## Gemini 2.5 Flash` header so a future second reviewer can be added without changing the format.
 - **Noise filtering**: lockfiles, minified assets, and `dist/`/`build/` are excluded from the diff so they don't burn tokens.
-- **Size guard**: bails out with a message (exit `0`) if the diff exceeds ~100k estimated tokens.
+- **Size guard**: bails out with a message (exit `0`) if the assembled prompt (diff + optional intent + optional full files) exceeds ~100k estimated tokens.
 
 ## Exit codes
 

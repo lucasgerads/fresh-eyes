@@ -180,11 +180,15 @@ def summarize_diff(
             f"({_plural(commits, 'commit')}, {_plural(files, 'file')}, ~{tokens})"
         )
 
-    # since mode (also covers the bare default, which resolves to HEAD~1 in the CLI)
-    assert mode == "since" and since_hash is not None
-    since_short = since_hash[:7]
-    commits = _count_commits(f"{since_hash}..{head_at_start}")
-    return (
-        f"{since_short}..{head_short} "
-        f"({_plural(commits, 'commit')}, {_plural(files, 'file')}, ~{tokens})"
-    )
+    if mode == "since":
+        # Also covers the bare default, which resolves to HEAD~1 in the CLI.
+        if since_hash is None:
+            raise ValueError("since mode requires since_hash")
+        since_short = since_hash[:7]
+        commits = _count_commits(f"{since_hash}..{head_at_start}")
+        return (
+            f"{since_short}..{head_short} "
+            f"({_plural(commits, 'commit')}, {_plural(files, 'file')}, ~{tokens})"
+        )
+
+    raise ValueError(f"unknown mode: {mode}")
