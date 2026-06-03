@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from openai import OpenAI
+
+from . import config
 
 
 SYSTEM_INSTRUCTIONS = """You are a senior engineer doing a code review. You are NOT the author.
@@ -82,14 +83,20 @@ def enabled_reviewers(only: str | None) -> list[Reviewer]:
     """Resolve which reviewers to run.
 
     If `only` is given, return just that reviewer (raise MissingKeyError if its
-    key is absent). Otherwise return all reviewers whose API key is set.
+    key is absent). `--only` overrides the config `enabled` flag but still needs
+    a key. Otherwise return every reviewer that is enabled in config and has a
+    resolvable key (env var or secrets.toml).
     """
     if only:
         r = _by_name(only)
-        if not os.environ.get(r.env_var):
+        if not config.resolve_key(r.name, r.env_var):
             raise MissingKeyError(r.env_var)
         return [r]
-    return [r for r in REVIEWERS if os.environ.get(r.env_var)]
+    return [
+        r
+        for r in REVIEWERS
+        if config.is_enabled_in_config(r.name) and config.resolve_key(r.name, r.env_var)
+    ]
 
 
 def build_prompt(
@@ -131,8 +138,10 @@ def run_one(reviewer: Reviewer, prompt: str) -> tuple[str, str]:
     """Call a single reviewer. Returns (label, body). Failure is captured into
     the body so one bad API does not kill the whole run."""
     try:
-        key = os.environ[reviewer.env_var]
-        model = os.environ.get(reviewer.model_env_var, reviewer.default_model)
+        key = config.resolve_key(reviewer.name, reviewer.env_var)
+        model = config.resolve_model(
+            reviewer.name, reviewer.model_env_var, reviewer.default_model
+        )
         client = OpenAI(api_key=key, base_url=reviewer.base_url)
         response = client.chat.completions.create(
             model=model,

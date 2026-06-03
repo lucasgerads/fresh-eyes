@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import sys
 from pathlib import Path
 
-from . import __version__, diff, reviewers
+from . import __version__, config, diff, reviewers
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -49,6 +50,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--disable",
         action="store_true",
         help="Disable fresh-eyes in this repo",
+    )
+    mode_group.add_argument(
+        "--set-key",
+        metavar="REVIEWER",
+        choices=reviewers.REVIEWER_NAMES,
+        help=f"Store an API key for a reviewer ({', '.join(reviewers.REVIEWER_NAMES)}) "
+        "in ~/.config/fresh-eyes/secrets.toml (mode 600). Prompts for the key.",
     )
 
     context_group = parser.add_mutually_exclusive_group()
@@ -111,6 +119,15 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
 
     try:
+        if args.set_key:
+            key = getpass.getpass(f"Enter API key for {args.set_key} (input hidden): ").strip()
+            if not key:
+                print("ERROR: no key entered.", file=sys.stderr)
+                return 1
+            path = config.set_key(args.set_key, key)
+            print(f"Saved {args.set_key} key to {path} (mode 600).")
+            return 0
+
         if args.init:
             diff.enable()
             print("fresh-eyes enabled in this repo.")
@@ -172,8 +189,9 @@ def main(argv: list[str] | None = None) -> int:
         active = reviewers.enabled_reviewers(args.only)
         if not active:
             print(
-                "ERROR: no reviewer API keys found. Set at least one of: "
-                "GEMINI_API_KEY, MISTRAL_API_KEY, DEEPSEEK_API_KEY.",
+                "ERROR: no reviewer API keys found. Set a key via env var "
+                "(GEMINI_API_KEY, MISTRAL_API_KEY, DEEPSEEK_API_KEY) or "
+                "~/.config/fresh-eyes/secrets.toml (fresh-eyes --set-key <reviewer>).",
                 file=sys.stderr,
             )
             return 2
@@ -195,9 +213,13 @@ def main(argv: list[str] | None = None) -> int:
 
     except reviewers.MissingKeyError as e:
         print(
-            f"ERROR: {e.env_var} is not set.",
+            f"ERROR: no key for that reviewer. Set {e.env_var} or run "
+            f"`fresh-eyes --set-key <reviewer>`.",
             file=sys.stderr,
         )
+        return 2
+    except config.ConfigError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
         return 2
     except diff.GitError as e:
         print(f"ERROR: git command failed: {e}", file=sys.stderr)
