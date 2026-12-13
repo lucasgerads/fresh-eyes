@@ -103,15 +103,18 @@ def changed_files(mode: str, head_at_start: str, since_hash: str | None) -> list
 
 def read_file_at(ref: str, path: str) -> str | None:
     """Read file content at a git ref. ref=':' reads from the index.
-    Returns None if the file does not exist there (e.g. deleted in the diff)."""
+    Skip deleted files, binary blobs and text that cannot be read as UTF-8."""
+    spec = f":{path}" if ref == ":" else f"{ref}:{path}"
     result = subprocess.run(
-        ["git", "show", f"{ref}:{path}"],
+        ["git", "show", spec],
         capture_output=True,
-        text=True,
     )
-    if result.returncode != 0:
+    if result.returncode != 0 or b"\x00" in result.stdout:
         return None
-    return result.stdout
+    try:
+        return result.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 def compute_diff(
