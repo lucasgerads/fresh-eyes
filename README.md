@@ -108,6 +108,8 @@ fresh-eyes --diff-only                     # send only diff hunks, skip full fil
 fresh-eyes --since HEAD~3 --context "Refactors auth to use the new token store"
 ```
 
+Full-file attachments skip deleted files, files containing NUL bytes and files that cannot be decoded as UTF-8. Git's diff still reports binary changes.
+
 Use `--context` to tell the reviewer the author's stated goal — the prompt asks it to use this for grading "does the diff do what the author claims?" while still surfacing out-of-scope issues. Use `--diff-only` to drop the full-file attachments when you know the diff is self-contained or the changed files are very large (cuts token cost on paid providers).
 
 ## Claude Code integration
